@@ -135,13 +135,13 @@ public final class AppGroupMailbox<Message: Codable & Sendable>: @unchecked Send
     /// Permanently removes the claimed message.
     public func acknowledge() throws {
       guard let mailbox else { throw MailboxError.mailboxDeallocated }
-      try mailbox.finishClaim(at: claimedURL, originalName: originalName, acknowledge: true)
+      try mailbox.finishClaim(at: claimedURL, disposition: .acknowledge)
     }
 
     /// Returns the message to the pending queue at its original position.
     public func release() throws {
       guard let mailbox else { throw MailboxError.mailboxDeallocated }
-      try mailbox.finishClaim(at: claimedURL, originalName: originalName, acknowledge: false)
+      try mailbox.finishClaim(at: claimedURL, disposition: .returnToPending(originalName))
     }
 
     /// Extends the claim lease so abandoned-claim recovery waits another ``Limits/claimTimeout``.
@@ -496,21 +496,28 @@ public final class AppGroupMailbox<Message: Codable & Sendable>: @unchecked Send
     }
   }
 
-  private func finishClaim(at url: URL, originalName: String, acknowledge: Bool) throws {
+  private enum ClaimDisposition {
+    case acknowledge
+    case returnToPending(String)
+  }
+
+  private func restorePending(at url: URL, originalName: String) throws {
+    let destination = directory.appendingPathComponent(originalName, isDirectory: false)
+    if fileManager.fileExists(atPath: destination.path), try quarantine(destination) {
+      emitDiagnostic(.unsafeFileQuarantined)
+    }
+    try fileManager.moveItem(at: url, to: destination)
+  }
+
+  private func finishClaim(at url: URL, disposition: ClaimDisposition) throws {
     try withLock {
       guard fileManager.fileExists(atPath: url.path) else { throw MailboxError.claimNoLongerExists }
       do {
-        if acknowledge {
+        switch disposition {
+        case .acknowledge:
           try fileManager.removeItem(at: url)
-        } else {
-          let destination = directory.appendingPathComponent(originalName, isDirectory: false)
-          if fileManager.fileExists(atPath: destination.path) {
-            // Conflicting pending file blocks release; quarantine it so the claim can return.
-            if try quarantine(destination) {
-              emitDiagnostic(.unsafeFileQuarantined)
-            }
-          }
-          try fileManager.moveItem(at: url, to: destination)
+        case .returnToPending(let originalName):
+          try restorePending(at: url, originalName: originalName)
         }
       } catch let error as MailboxError {
         throw error
@@ -518,7 +525,7 @@ public final class AppGroupMailbox<Message: Codable & Sendable>: @unchecked Send
         throw MailboxError.ioFailure
       }
     }
-    if !acknowledge { postNotification() }
+    if case .returnToPending = disposition { postNotification() }
   }
 
   fileprivate func renewClaim(at url: URL) throws {
@@ -529,6 +536,39 @@ public final class AppGroupMailbox<Message: Codable & Sendable>: @unchecked Send
       } catch {
         throw MailboxError.ioFailure
       }
+    }
+  }
+
+  private enum MessageState {
+    case pending
+    case leased(originalName: String)
+    case malformedClaim
+  }
+
+  private enum MaintenanceAction {
+    case retain
+    case quarantineMalformed
+    case quarantineUnsafe
+    case expire
+    case recover(originalName: String)
+  }
+
+  private func maintenanceAction(
+    for state: MessageState, enqueuedAt: Date?, modifiedAt: Date, now: Date
+  ) -> MaintenanceAction {
+    let messageAge = now.timeIntervalSince(enqueuedAt ?? modifiedAt)
+    switch state {
+    case .malformedClaim:
+      return .quarantineUnsafe
+    case .pending:
+      guard enqueuedAt != nil else { return .quarantineMalformed }
+      return messageAge > limits.messageLifetime ? .expire : .retain
+    case .leased(let originalName):
+      guard now.timeIntervalSince(modifiedAt) > limits.claimTimeout else { return .retain }
+      if messageAge > limits.messageLifetime {
+        return enqueuedAt == nil ? .quarantineMalformed : .expire
+      }
+      return .recover(originalName: originalName)
     }
   }
 
@@ -554,29 +594,32 @@ public final class AppGroupMailbox<Message: Codable & Sendable>: @unchecked Send
         }
         continue
       }
-      let claimedOriginalName: String?
-      if name.hasPrefix("claimed-") {
-        guard let originalName = Self.originalName(fromClaimName: name) else {
-          if try quarantine(url) {
-            emitDiagnostic(.unsafeFileQuarantined)
-          }
-          continue
-        }
-        claimedOriginalName = originalName
+      let state: MessageState
+      if name.hasPrefix("pending-") {
+        state = .pending
+      } else if let originalName = Self.originalName(fromClaimName: name) {
+        state = .leased(originalName: originalName)
       } else {
-        claimedOriginalName = nil
+        state = .malformedClaim
       }
-      let modificationDate = values?.contentModificationDate ?? now
-      let claimAge = now.timeIntervalSince(modificationDate)
-      let enqueuedAt = enqueuedAt(from: url)
-      if name.hasPrefix("pending-"), enqueuedAt == nil {
-        if try quarantine(url) {
-          emitDiagnostic(.malformedMessageQuarantined)
-        }
+      let timestamp: Date?
+      if case .malformedClaim = state {
+        timestamp = nil
+      } else {
+        timestamp = enqueuedAt(from: url)
+      }
+      let action = maintenanceAction(
+        for: state, enqueuedAt: timestamp,
+        modifiedAt: values?.contentModificationDate ?? now, now: now
+      )
+      switch action {
+      case .retain:
         continue
-      }
-      let messageAge = now.timeIntervalSince(enqueuedAt ?? modificationDate)
-      if name.hasPrefix("pending-"), messageAge > limits.messageLifetime {
+      case .quarantineUnsafe:
+        if try quarantine(url) { emitDiagnostic(.unsafeFileQuarantined) }
+      case .quarantineMalformed:
+        if try quarantine(url) { emitDiagnostic(.malformedMessageQuarantined) }
+      case .expire:
         do {
           try fileManager.removeItem(at: url)
           emitDiagnostic(.expiredMessageRemoved)
@@ -586,33 +629,10 @@ public final class AppGroupMailbox<Message: Codable & Sendable>: @unchecked Send
         } catch {
           throw MailboxError.ioFailure
         }
-      } else if name.hasPrefix("claimed-"), claimAge > limits.claimTimeout,
-        let original = claimedOriginalName
-      {
-        if messageAge > limits.messageLifetime {
-          if enqueuedAt == nil {
-            if try quarantine(url) {
-              emitDiagnostic(.malformedMessageQuarantined)
-            }
-          } else {
-            do {
-              try fileManager.removeItem(at: url)
-              emitDiagnostic(.expiredMessageRemoved)
-              recoveredMessages = true
-            } catch let error as CocoaError where error.code == .fileNoSuchFile {
-              continue
-            } catch {
-              throw MailboxError.ioFailure
-            }
-          }
-          continue
-        }
-        let destination = directory.appendingPathComponent(original, isDirectory: false)
-        if fileManager.fileExists(atPath: destination.path) {
-          // Conflicting pending file blocks restore; quarantine it so the claim can return.
-          if try quarantine(destination) {
-            emitDiagnostic(.unsafeFileQuarantined)
-          }
+      case .recover(let originalName):
+        let destination = directory.appendingPathComponent(originalName, isDirectory: false)
+        if fileManager.fileExists(atPath: destination.path), try quarantine(destination) {
+          emitDiagnostic(.unsafeFileQuarantined)
         }
         if (try? fileManager.moveItem(at: url, to: destination)) != nil {
           recoveredMessages = true
